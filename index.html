@@ -2146,10 +2146,7 @@ body {
         let apiKey = '';
         let isProcessing = false;
         let wasVoiceInput = false; // NEW: Track if current question was via voice
-        let currentUtterance = null; // NEW: Track current TTS utterance
-        let isSpeaking = false;           // Track if TTS is active
-        let currentAudioContext = null;   // Current Audio element for TTS playback
-        let _ttsAbortController = null;   // AbortController for in-flight TTS fetch
+        let currentUtterance = null;
         // BACKEND_DOMAIN comes from config.js.
 
         // OpenAI Configuration with NEW SYSTEM PROMPT
@@ -2898,202 +2895,37 @@ body {
         }
 
 
-        // NEW: Browser Text-to-Speech Function
-        // function speakText(text) {
-        //     // Stop any ongoing speech
-        //     if (isSpeaking) {
-        //         window.speechSynthesis.cancel();
-        //     }
-            
-        //     // Create new utterance
-        //     currentUtterance = new SpeechSynthesisUtterance(text);
-            
-        //     // Set language based on current selection
-        //     currentUtterance.lang = currentLang === 'en' ? 'en-US' : 'es-ES';
-        //     currentUtterance.rate = 1.0;
-        //     currentUtterance.pitch = 1.0;
-        //     currentUtterance.volume = 1.0;
-            
-        //     // Get voices and set appropriate one
-        //     const voices = window.speechSynthesis.getVoices();
-        //     const targetLang = currentLang === 'en' ? 'en' : 'es';
-        //     const voice = voices.find(v => v.lang.startsWith(targetLang));
-        //     if (voice) {
-        //         currentUtterance.voice = voice;
-        //     }
-            
-        //     // Event handlers
-        //     currentUtterance.onstart = () => {
-        //         isSpeaking = true;
-        //         showSpeakingIndicator();
-        //     };
-            
-        //     currentUtterance.onend = () => {
-        //         isSpeaking = false;
-        //         hideSpeakingIndicator();
-        //     };
-            
-        //     currentUtterance.onerror = (event) => {
-        //         console.error('TTS error:', event);
-        //         isSpeaking = false;
-        //         hideSpeakingIndicator();
-        //     };
-            
-        //     // Speak
-        //     window.speechSynthesis.speak(currentUtterance);
-        // }
+        function speakText(text) {
+            if (!text.trim()) return;
+            stopSpeaking();
 
-        async function speakText(text) {
-            // Stop any ongoing speech and cancel any in-flight request
-            if (isSpeaking) stopSpeaking();
-
-            addEvent("TTS API Call Sent", text);
-            addEvent('Button Click', "Read Message Aloud. Text: " + text);
-
-            isSpeaking = true;
-            showSpeakingIndicator();
-
-            // AbortController lets stopSpeaking() cancel the fetch mid-stream
-            _ttsAbortController = new AbortController();
-
-            try {
-                const response = await fetch(BACKEND_DOMAIN + '/api/tts', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        text:     text,
-                        language: currentLang,
-                        voice:    'nova',   // female voice for both languages
-                        speed:    0.8       // slightly slower for clarity
-                    }),
-                    signal: _ttsAbortController.signal
-                });
-
-                if (!response.ok) throw new Error(`TTS HTTP ${response.status}`);
-
-                addEvent("TTS API Response Received", "Audio Stream Started");
-
-                // ── Streaming path: MediaSource Extensions ───────────────────
-                // audio/mpeg (MP3) is supported by Chrome, Edge, Firefox ≥ 42,
-                // and Safari ≥ 15.4.  Fall back to full-buffer for older Safari.
-                const mseSupported =
-                    typeof MediaSource !== 'undefined' &&
-                    MediaSource.isTypeSupported('audio/mpeg');
-
-                if (mseSupported) {
-                    const mediaSource = new MediaSource();
-                    const audio       = new Audio();
-                    const objectUrl   = URL.createObjectURL(mediaSource);
-                    audio.src         = objectUrl;
-                    currentAudioContext = audio;
-
-                    // Wire up end / error handlers before play()
-                    audio.addEventListener('ended', () => {
-                        isSpeaking = false;
-                        hideSpeakingIndicator();
-                        URL.revokeObjectURL(objectUrl);
-                        currentAudioContext = null;
-                    }, { once: true });
-                    audio.addEventListener('error', () => {
-                        console.error('MSE audio error', audio.error);
-                        isSpeaking = false;
-                        hideSpeakingIndicator();
-                        URL.revokeObjectURL(objectUrl);
-                        currentAudioContext = null;
-                    }, { once: true });
-
-                    // sourceopen fires once the MediaSource is attached to the element
-                    mediaSource.addEventListener('sourceopen', async () => {
-                        URL.revokeObjectURL(objectUrl); // GC the blob URL early
-                        const sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
-
-                        // Queue for chunks that arrive while sourceBuffer is still updating
-                        const appendQueue = [];
-                        let streamDone = false;
-
-                        function tryAppend() {
-                            if (sourceBuffer.updating || appendQueue.length === 0) return;
-                            sourceBuffer.appendBuffer(appendQueue.shift());
-                        }
-
-                        sourceBuffer.addEventListener('updateend', () => {
-                            if (appendQueue.length > 0) {
-                                tryAppend();
-                            } else if (streamDone) {
-                                try { mediaSource.endOfStream(); } catch (_) {}
-                            }
-                        });
-
-                        try {
-                            const reader  = response.body.getReader();
-                            while (true) {
-                                const { done, value } = await reader.read();
-                                if (done) {
-                                    streamDone = true;
-                                    // If nothing is pending, close the stream now
-                                    if (!sourceBuffer.updating && appendQueue.length === 0) {
-                                        try { mediaSource.endOfStream(); } catch (_) {}
-                                    }
-                                    break;
-                                }
-                                appendQueue.push(value);
-                                tryAppend();
-                            }
-                        } catch (err) {
-                            if (err.name !== 'AbortError') console.error('TTS stream read error:', err);
-                            isSpeaking = false;
-                            hideSpeakingIndicator();
-                            try { mediaSource.endOfStream('network'); } catch (_) {}
-                        }
-                    }, { once: true });
-
-                    // Start playback — browser will buffer as chunks arrive
-                    audio.play().catch(err => {
-                        console.error('TTS play() failed:', err);
-                        isSpeaking = false;
-                        hideSpeakingIndicator();
-                    });
-
-                } else {
-                    // ── Fallback: buffer the entire MP3, then play ────────────
-                    const arrayBuffer = await response.arrayBuffer();
-                    const audioBlob   = new Blob([arrayBuffer], { type: 'audio/mpeg' });
-                    const audioUrl    = URL.createObjectURL(audioBlob);
-
-                    const audio = new Audio(audioUrl);
-                    currentAudioContext = audio;
-
-                    audio.addEventListener('ended', () => {
-                        isSpeaking = false;
-                        hideSpeakingIndicator();
-                        URL.revokeObjectURL(audioUrl);
-                        currentAudioContext = null;
-                    }, { once: true });
-                    audio.addEventListener('error', () => {
-                        console.error('Audio playback error', audio.error);
-                        isSpeaking = false;
-                        hideSpeakingIndicator();
-                        URL.revokeObjectURL(audioUrl);
-                        currentAudioContext = null;
-                    }, { once: true });
-
-                    audio.play().catch(err => {
-                        console.error('TTS play() failed:', err);
-                        isSpeaking = false;
-                        hideSpeakingIndicator();
-                        URL.revokeObjectURL(audioUrl);
-                        currentAudioContext = null;
-                    });
-                }
-
-            } catch (error) {
-                if (error.name === 'AbortError') return; // User pressed Stop — clean exit
-                console.error('TTS API error:', error);
-                isSpeaking = false;
-                hideSpeakingIndicator();
-            } finally {
-                _ttsAbortController = null;
+            const synth = window.speechSynthesis;
+            const voice = synth?.getVoices().find(voice =>
+                voice.localService && voice.lang.toLowerCase().split(/[-_]/)[0] === currentLang);
+            if (!voice || !window.SpeechSynthesisUtterance) {
+                showToastNotification(currentLang === 'es'
+                    ? 'Activa una voz en español en tu dispositivo para leer en voz alta.'
+                    : 'Enable an English voice on your device to read aloud.');
+                return;
             }
+
+            const utterance = new window.SpeechSynthesisUtterance(text);
+            utterance.voice = voice;
+            utterance.lang = voice.lang;
+            utterance.rate = 0.8;
+            currentUtterance = utterance;
+
+            utterance.onstart = () => {
+                if (currentUtterance === utterance) showSpeakingIndicator();
+            };
+            utterance.onend = utterance.onerror = () => {
+                if (currentUtterance !== utterance) return;
+                currentUtterance = null;
+                hideSpeakingIndicator();
+            };
+
+            addEvent('Button Click', 'Read Message Aloud');
+            synth.speak(utterance);
         }
 
         // Show the back button
@@ -3138,35 +2970,14 @@ body {
             }
         }
         
-        // NEW: Browser Text to Speech Stop speaking
-        // function stopSpeaking() {
-        //     if (isSpeaking) {
-        //         window.speechSynthesis.cancel();
-        //         isSpeaking = false;
-        //         hideSpeakingIndicator();
-        //     }
-        // }
-
         function stopSpeaking() {
-            if (isSpeaking) {
-                // Cancel the in-flight TTS fetch (stops the stream mid-download)
-                if (_ttsAbortController) {
-                    _ttsAbortController.abort();
-                    _ttsAbortController = null;
-                }
-                // Pause and reset the audio element
-                if (currentAudioContext) {
-                    currentAudioContext.pause();
-                    currentAudioContext.currentTime = 0;
-                    currentAudioContext = null;
-                }
-                isSpeaking = false;
-                hideSpeakingIndicator();
-                addEvent('Button Click', 'Stop Reading Message Aloud');
-            }
+            if (!currentUtterance) return;
+            currentUtterance = null;
+            window.speechSynthesis.cancel();
+            hideSpeakingIndicator();
+            addEvent('Button Click', 'Stop Reading Message Aloud');
         }
 
-        
         // NEW: Show speaking indicator
         function showSpeakingIndicator() {
             let indicator = document.getElementById('speaking-indicator');
@@ -3605,7 +3416,7 @@ body {
             syncMessagesToSession(); // Push updated messages to server session
 
             // Pass empty followups — they are shown in the suggestions area, not the bubble
-            addAssistantMessage(answer, []);
+            const answerText = addAssistantMessage(answer, []);
 
             // Show follow-up pills in the suggestions area (if any).
             // If the clicked suggestion has no further follow-ups, leave the
@@ -3617,7 +3428,7 @@ body {
 
             // Speak if voice was used
             if (wasVoiceInput) {
-                speakText(answer);
+                speakText(answerText.innerText);
                 wasVoiceInput = false; // Reset flag
             }
 
@@ -3688,10 +3499,9 @@ body {
             messages.appendChild(messageDiv);
 
             // Add speaker button event listener
+            const messageText = messageDiv.querySelector('.message-text');
             const speakerBtn = messageDiv.querySelector('.speaker-btn');
-            speakerBtn.addEventListener('click', () => {
-                speakText(text);
-            });
+            speakerBtn.addEventListener('click', () => speakText(messageText.innerText));
 
             // Add click handlers to follow-up buttons
             if (followups && followups.length > 0) {
@@ -3705,6 +3515,7 @@ body {
             }
 
             scrollToBottom();
+            return messageText;
         }
 
         // Handle Follow-up Click (legacy - now handled inline)
@@ -3891,12 +3702,12 @@ body {
                                 // Wire the speaker button now that the full text is known
                                 const speakerBtn = streamingDiv.querySelector('.speaker-btn');
                                 if (speakerBtn) {
-                                    speakerBtn.addEventListener('click', () => speakText(finalText));
+                                    speakerBtn.addEventListener('click', () => speakText(streamingTextEl.innerText));
                                 }
                             } else {
                                 // No tokens arrived (shouldn't happen in practice)
                                 document.getElementById('typing-indicator')?.remove();
-                                addAssistantMessage(finalText, []);
+                                streamingTextEl = addAssistantMessage(finalText, []);
                             }
 
                             // Persist to history and sync to server session
@@ -3910,7 +3721,7 @@ body {
                                     : null);
 
                             if (wasVoiceInput) {
-                                speakText(finalText);
+                                speakText(streamingTextEl.innerText);
                                 wasVoiceInput = false;
                             }
 
@@ -4548,6 +4359,7 @@ body {
             });
             landing.focus();
             initSpeechRecognition();
+            window.speechSynthesis?.getVoices();
             updateLanguage();
             updateModalTranslations();
             renderStarterQuestions();
